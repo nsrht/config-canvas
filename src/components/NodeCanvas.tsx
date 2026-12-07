@@ -5,6 +5,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import {
@@ -13,15 +14,18 @@ import {
   Controls,
   Handle,
   MiniMap,
+  NodeChangeset,
   Panel,
   Position,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useUpdateNodeInternals,
   type Connection,
   type Edge,
   type NodeProps,
   type NodeTypes,
+  type OnNodesChange,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -514,31 +518,99 @@ function NodeCanvasInner({
   onNotify,
 }: NodeCanvasProps) {
   const { screenToFlowPosition, fitView } = useReactFlow();
+  const updateNodeInternals = useUpdateNodeInternals();
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [showMiniMap, setShowMiniMap] = useState(true);
-  const [selectedNodeId, setSelectedNodeId] = useState<string>('[]');
-  const [manualPositions, setManualPositions] = useState<Map<string, { x: number; y: number }>>(
-    () => new Map()
-  );
+  const [layoutVersion, setLayoutVersion] = useState(0);
 
-  const { nodes: baseNodes, edges: computedEdges } = useMemo(
+  const selectedNodeIdRef = useRef<string>('[]');
+  const manualPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+
+  const { nodes: layoutNodes, edges: computedEdges } = useMemo(
     () =>
       buildConfigGraph(data, {
         collapsedIds,
         matchingPaths,
-        manualPositions,
       }),
-    [data, collapsedIds, matchingPaths, manualPositions]
+    [data, collapsedIds, matchingPaths]
   );
 
-  const nodes = useMemo(
-    () =>
-      baseNodes.map((n) => ({
-        ...n,
-        selected: n.id === selectedNodeId,
-      })),
-    [baseNodes, selectedNodeId]
+  const [nodes, setNodes] = useState<ConfigFlowNode[]>(() =>
+    layoutNodes.map((n) => ({
+      ...n,
+      selected: n.id === '[]',
+    }))
   );
+
+  const prevSyncRef = useRef({ layoutNodes, layoutVersion });
+
+  useEffect(() => {
+    if (
+      prevSyncRef.current.layoutNodes === layoutNodes &&
+      prevSyncRef.current.layoutVersion === layoutVersion
+    ) {
+      return;
+    }
+    prevSyncRef.current = { layoutNodes, layoutVersion };
+
+    const handleChangedIds: string[] = [];
+    setNodes((prevNodes) => {
+      const prevById = new Map(prevNodes.map((n) => [n.id, n]));
+      return layoutNodes.map((next) => {
+        const prev = prevById.get(next.id);
+        const manualPos = manualPositionsRef.current.get(next.id);
+        const position = manualPos ?? next.position;
+
+        if (!prev) {
+          return {
+            ...next,
+            position,
+            selected: next.id === selectedNodeIdRef.current,
+          };
+        }
+
+        const prevLinks = prev.data.childLinks
+          .map((l) => `${String(l.key)}:${l.childKind}`)
+          .join('|');
+        const nextLinks = next.data.childLinks
+          .map((l) => `${String(l.key)}:${l.childKind}`)
+          .join('|');
+        if (prevLinks !== nextLinks) {
+          handleChangedIds.push(next.id);
+        }
+
+        return {
+          ...next,
+          position,
+          measured: prev.measured,
+          selected: prev.selected,
+          dragging: prev.dragging,
+        };
+      });
+    });
+
+    if (handleChangedIds.length > 0) {
+      requestAnimationFrame(() => {
+        updateNodeInternals(handleChangedIds);
+      });
+    }
+  }, [layoutNodes, layoutVersion, updateNodeInternals]);
+
+  const handleNodesChange: OnNodesChange<ConfigFlowNode> = useCallback((changes) => {
+    const filteredChanges = new NodeChangeset<ConfigFlowNode>();
+    for (const ch of changes) {
+      // Canvas nodes reflect JSON structure; ignore keyboard/internal removals
+      if (ch.type === 'remove') continue;
+      if (ch.type === 'position' && ch.position) {
+        manualPositionsRef.current.set(ch.id, ch.position);
+      } else if (ch.type === 'select' && ch.selected) {
+        selectedNodeIdRef.current = ch.id;
+      }
+      filteredChanges.add(ch);
+    }
+    if (filteredChanges.isEmpty()) return;
+    setNodes((prev) => filteredChanges.applyTo(prev));
+  }, []);
 
   const handleToggleCollapse = useCallback((nodeId: string) => {
     setCollapsedIds((prev) => {
@@ -596,12 +668,14 @@ function NodeCanvasInner({
 
   const resolveSelectedContainerPath = useCallback((): JsonPath => {
     if (data === undefined) return [];
-    const found = nodes.find((n) => n.id === selectedNodeId);
+    const found =
+      nodes.find((n) => n.selected) ??
+      nodes.find((n) => n.id === selectedNodeIdRef.current);
     if (found && found.data.kind !== 'primitive') {
       return found.data.path;
     }
     return [];
-  }, [data, nodes, selectedNodeId]);
+  }, [data, nodes]);
 
   const spawnNode = useCallback(
     (kind: 'object' | 'array', dropPosition?: { x: number; y: number }) => {
@@ -614,11 +688,7 @@ function NodeCanvasInner({
         const newIndex = parent.length;
         const newPath: JsonPath = [...parentPath, newIndex];
         if (dropPosition) {
-          setManualPositions((prev) => {
-            const next = new Map(prev);
-            next.set(serializePath(newPath), dropPosition);
-            return next;
-          });
+          manualPositionsRef.current.set(serializePath(newPath), dropPosition);
         }
         onChangeValue(parentPath, [...parent, nextVal]);
         onNotify?.(`Added new ${kind} node to ${parentPath.length === 0 ? 'Root' : String(parentPath[parentPath.length - 1])}`);
@@ -635,11 +705,7 @@ function NodeCanvasInner({
         }
         const newPath: JsonPath = [...parentPath, key];
         if (dropPosition) {
-          setManualPositions((prev) => {
-            const next = new Map(prev);
-            next.set(serializePath(newPath), dropPosition);
-            return next;
-          });
+          manualPositionsRef.current.set(serializePath(newPath), dropPosition);
         }
         onChangeValue(parentPath, { ...parent, [key]: nextVal });
         onNotify?.(`Added "${key}" (${kind}) node`);
@@ -680,11 +746,7 @@ function NodeCanvasInner({
 
       const moved = moveNodeIn(data, targetNode.data.path, sourceNode.data.path);
       if (moved) {
-        setManualPositions((prev) => {
-          const next = new Map(prev);
-          next.delete(targetNode.id);
-          return next;
-        });
+        manualPositionsRef.current.delete(targetNode.id);
         onReplaceRoot(moved.nextRoot);
         onNotify?.(`Moved "${targetNode.data.title}" into "${sourceNode.data.title}"`);
       }
@@ -714,7 +776,8 @@ function NodeCanvasInner({
   );
 
   const handleAutoLayout = useCallback(() => {
-    setManualPositions(new Map());
+    manualPositionsRef.current.clear();
+    setLayoutVersion((v) => v + 1);
     setTimeout(() => {
       void fitView({ padding: 0.2, duration: 250 });
     }, 30);
@@ -728,14 +791,14 @@ function NodeCanvasInner({
     setCollapsedIds(new Set());
   }, []);
 
-  // Auto-focus first matched node when searching
+  // Auto-focus first matched node when searching (not on drag/selection updates)
   useEffect(() => {
     if (!matchingPaths || matchingPaths.size === 0) return;
-    const matchedNode = nodes.find((n) => n.data.isHighlighted && !n.data.isRoot);
+    const matchedNode = layoutNodes.find((n) => n.data.isHighlighted && !n.data.isRoot);
     if (matchedNode) {
       void fitView({ nodes: [{ id: matchedNode.id }], padding: 0.4, duration: 250 });
     }
-  }, [matchingPaths, fitView, nodes]);
+  }, [matchingPaths, fitView, layoutNodes]);
 
   return (
     <CanvasActionsContext.Provider value={actions}>
@@ -748,29 +811,10 @@ function NodeCanvasInner({
           nodes={nodes}
           edges={computedEdges}
           nodeTypes={NODE_TYPES_MAP}
-          onNodesChange={(changes) => {
-            let positionsChanged = false;
-            const positionUpdates: [string, { x: number; y: number }][] = [];
-            for (const ch of changes) {
-              if (ch.type === 'position' && ch.position) {
-                positionsChanged = true;
-                positionUpdates.push([ch.id, ch.position]);
-              } else if (ch.type === 'select' && ch.selected) {
-                setSelectedNodeId(ch.id);
-              }
-            }
-            if (positionsChanged) {
-              setManualPositions((prev) => {
-                const next = new Map(prev);
-                for (const [id, pos] of positionUpdates) {
-                  next.set(id, pos);
-                }
-                return next;
-              });
-            }
-          }}
+          onNodesChange={handleNodesChange}
           onConnect={handleConnect}
           isValidConnection={isValidConnection}
+          deleteKeyCode={null}
           fitView
           fitViewOptions={{ padding: 0.2 }}
           minZoom={0.2}
